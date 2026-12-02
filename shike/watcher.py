@@ -77,6 +77,7 @@ class WatcherManager:
         self.handlers: dict[str, tuple[object, object, object]] = {}  # account_id -> (client, handler, builder)
         self.states: dict[str, str] = {}  # account_id -> listening / error / idle
         self.cooldowns: dict[str, float] = {}  # watcher_id -> last_hit_epoch
+        self.resolved_ids: dict[tuple[str, str], int] = {}  # (account_id, target.lower()) -> chat_id
         self.tasks: set[asyncio.Task] = set()
         self.sync_lock = asyncio.Lock()
 
@@ -119,12 +120,13 @@ class WatcherManager:
                 existing = self.handlers.get(account_id)
                 current_client = self.telegram.clients.get(account_id)
                 if existing and existing[0] is current_client and current_client is not None and current_client.is_connected():
+                    await self._warm_sources(account_id, current_client, grouped[account_id])
                     self.states[account_id] = "listening"
                     continue
                 self._detach(account_id)
                 try:
                     async with self.telegram.account_client(account_id) as client:
-                        builder = events.NewMessage(incoming=True)
+                        builder = events.NewMessage()
 
                         async def on_message(event, _aid=account_id):
                             task = asyncio.create_task(self.handle_event(_aid, event))
@@ -133,11 +135,46 @@ class WatcherManager:
 
                         client.add_event_handler(on_message, builder)
                         self.handlers[account_id] = (client, on_message, builder)
+                        await self._warm_sources(account_id, client, grouped[account_id])
                         self.states[account_id] = "listening"
                 except Exception as exc:
                     err = telegram_error(exc)
                     logger.warning("监听账号 %s 连接未就绪：%s", account_id, err.code)
                     self.states[account_id] = "error"
+
+    async def _warm_sources(self, account_id: str, client, watchers: list[dict]) -> None:
+        if not hasattr(client, "get_entity"):
+            return
+        targets = {
+            src["target"].strip()
+            for w in watchers
+            for src in w.get("sources", [])
+            if src.get("target")
+        }
+        missing = [t for t in targets if (account_id, t.lower()) not in self.resolved_ids]
+        if not missing:
+            return
+        dialogs_loaded = False
+        for target in missing:
+            key = (account_id, target.lower())
+            lookup = int(target) if target.lstrip("-").isdigit() else target
+            try:
+                entity = await asyncio.wait_for(client.get_entity(lookup), 15)
+            except Exception:
+                if not dialogs_loaded and hasattr(client, "iter_dialogs"):
+                    dialogs_loaded = True
+                    with contextlib.suppress(Exception):
+                        async for _ in client.iter_dialogs(limit=None):
+                            pass
+                    try:
+                        entity = await asyncio.wait_for(client.get_entity(lookup), 15)
+                    except Exception:
+                        continue
+                else:
+                    continue
+            eid = getattr(entity, "id", None)
+            if eid is not None:
+                self.resolved_ids[key] = int(eid)
 
     def _detach(self, account_id: str) -> None:
         entry = self.handlers.pop(account_id, None)
@@ -150,9 +187,15 @@ class WatcherManager:
         if self.stopping:
             return
         msg = getattr(event, "message", None)
-        if msg is None or getattr(msg, "out", False):
+        if msg is None:
             return
         text = getattr(msg, "raw_text", None) or getattr(msg, "message", "") or ""
+        if getattr(msg, "out", False) and (
+            text.startswith("【拾刻监听 ·")
+            or text.startswith("拾刻监听 ·")
+            or text.startswith("拾刻 ·")
+        ):
+            return
         has_media = bool(getattr(msg, "media", None))
         chat_id = getattr(event, "chat_id", None) or getattr(msg, "chat_id", None)
         chat = getattr(event, "chat", None)
@@ -177,7 +220,11 @@ class WatcherManager:
         for watcher in watchers:
             matched_source = None
             for src in watcher.get("sources", []):
-                if _source_matches(src["target"], chat_id, chat_username):
+                target_str = src["target"]
+                cached_id = self.resolved_ids.get((account_id, target_str.strip().lower()))
+                if _source_matches(target_str, chat_id, chat_username) or (
+                    cached_id is not None and _source_matches(str(cached_id), chat_id, None)
+                ):
                     matched_source = src
                     break
             if not matched_source:

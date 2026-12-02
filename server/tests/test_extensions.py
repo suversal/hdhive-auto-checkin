@@ -275,6 +275,20 @@ def test_watcher_readonly_channel_and_live_hit_flow(ready):
     assert hits[0]["actionStatus"]["notified"] is True
     assert hits[0]["actionStatus"]["forwarded"] is True
 
+    # Outgoing message in own channel should also match (after cooldown), while Shike's own forwarded message should not self-loop
+    ready.app.state.watcher.cooldowns.clear()
+    msg_self_loop = SimpleNamespace(id=503, raw_text="【拾刻监听 · 频道上新提醒】\n开放注册", message="【拾刻监听 · 频道上新提醒】\n开放注册", out=True, media=None, chat_id=10012345)
+    msg_own_channel = SimpleNamespace(id=504, raw_text="自己频道测试：开放注册", message="自己频道测试：开放注册", out=True, media=None, chat_id=10012345)
+
+    async def trigger_own_channel():
+        await ready.app.state.watcher.handle_event(ready.account["id"], SimpleNamespace(message=msg_self_loop, chat_id=10012345, chat=chat, sender=sender))
+        await ready.app.state.watcher.handle_event(ready.account["id"], SimpleNamespace(message=msg_own_channel, chat_id=10012345, chat=chat, sender=sender))
+
+    asyncio.run(trigger_own_channel())
+    hits_after = ready.client.get("/api/watchers/hits").json()["items"]
+    assert len(hits_after) == 2
+    assert hits_after[0]["text"] == "自己频道测试：开放注册"
+
     # Removing account pauses watcher & detaches handler
     assert ready.client.delete("/api/accounts/" + ready.account["id"]).status_code == 200
     updated_watchers = ready.client.get("/api/watchers").json()["items"]
