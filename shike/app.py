@@ -373,7 +373,7 @@ def create_app(config: Config | None = None, *, client_factory=None) -> FastAPI:
 
     @app.get("/api/accounts/{account_id}/dialogs")
     async def dialogs(account_id: str, search: str = "", current=Depends(auth)):
-        return await asyncio.wait_for(app.state.telegram.dialogs(account_id, search[:100]), 40)
+        return await asyncio.wait_for(app.state.telegram.dialogs(account_id, search[:100]), 60)
 
     @app.post("/api/targets/resolve")
     async def resolve_target(body: ResolveInput, current=Depends(auth)):

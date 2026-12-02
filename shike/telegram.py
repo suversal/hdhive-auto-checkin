@@ -333,13 +333,13 @@ class TelegramService:
             try:
                 entity = await asyncio.wait_for(client.get_entity(int(target) if target.lstrip("-").isdigit() else target), 20)
             except ValueError:
-                # StringSession does not persist entity access hashes; refresh recent dialogs.
-                async for _ in client.iter_dialogs(limit=100):
+                # StringSession does not persist entity access hashes; refresh all dialogs.
+                async for _ in client.iter_dialogs(limit=None):
                     pass
                 try:
                     entity = await asyncio.wait_for(client.get_entity(int(target) if target.lstrip("-").isdigit() else target), 20)
                 except ValueError:
-                    raise AppError("TARGET_NOT_FOUND", "无法找到这个会话。请先在 Telegram 打开它，或从最近会话选择。") from None
+                    raise AppError("TARGET_NOT_FOUND", "无法找到这个会话。请确认 @用户名 或数字 ID 正确，或先在 Telegram 中打开该会话。") from None
             return self.entity_info(entity, target, allow_readonly=allow_readonly)
 
     async def forward_or_send(self, account_id, target, text, *, from_peer=None, message_id=None):
@@ -358,15 +358,17 @@ class TelegramService:
 
     async def dialogs(self, account_id, search=""):
         async with self.account_client(account_id) as client:
-            result = [{"id": "me", "name": "收藏夹", "type": "self", "sub": "Saved Messages", "icon": "book"}]
-            async for dialog in client.iter_dialogs(limit=100):
+            result = [{"id": "me", "chatId": "me", "name": "收藏夹", "type": "self", "sub": "Saved Messages", "icon": "book"}]
+            needle = search.strip().lower()
+            async for dialog in client.iter_dialogs(limit=None):
                 entity = dialog.entity
                 username = getattr(entity, "username", None)
-                target = "@" + username if username else str(dialog.id)
-                if search and search.lower() not in (dialog.name + " " + target).lower():
+                chat_id = str(dialog.id)
+                target = "@" + username if username else chat_id
+                if needle and needle not in (dialog.name + " " + target + " " + chat_id).lower():
                     continue
                 kind = "bot" if getattr(entity, "bot", False) else "user" if dialog.is_user else "group" if dialog.is_group else "channel"
-                result.append({"id": target, "name": dialog.name, "type": kind, "sub": target, "icon": "bot" if kind == "bot" else "users" if kind == "group" else "user" if kind == "user" else "send"})
+                result.append({"id": target, "chatId": chat_id, "name": dialog.name, "type": kind, "sub": target, "icon": "bot" if kind == "bot" else "users" if kind == "group" else "user" if kind == "user" else "send"})
             return result
 
     async def execute(self, task, run_id):
@@ -376,7 +378,7 @@ class TelegramService:
             try:
                 entity = await asyncio.wait_for(client.get_entity(int(task["target"]) if task["target"].lstrip("-").isdigit() else task["target"]), 20)
             except ValueError:
-                async for _ in client.iter_dialogs(limit=100):
+                async for _ in client.iter_dialogs(limit=None):
                     pass
                 entity = await client.get_entity(int(task["target"]) if task["target"].lstrip("-").isdigit() else task["target"])
             info = self.entity_info(entity, task["target"])

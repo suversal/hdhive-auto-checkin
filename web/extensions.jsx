@@ -510,12 +510,31 @@ function WatchersPage({ store, actions }) {
   );
 }
 
+function normalizeSourceInput(raw) {
+  let text = (raw || "").trim();
+  if (!text) return "";
+  const linkMatch = text.match(/^(?:https?:\/\/)?(?:t\.me|telegram\.me)\/([a-zA-Z0-9_]{4,32})(?:\/.*|\?.*)?$/i);
+  if (linkMatch) return "@" + linkMatch[1];
+  if (/^[a-zA-Z][a-zA-Z0-9_]{3,31}$/.test(text) && text.toLowerCase() !== "me") {
+    return "@" + text;
+  }
+  return text;
+}
+
+function bareChatId(id) {
+  const s = String(id || "").trim();
+  if (s.startsWith("-100")) return s.slice(4);
+  return s.replace(/^-/, "");
+}
+
 function WatcherDialog({ initial, accounts, onClose, onSaved }) {
   const [form, setForm] = useState(initial);
   const [sourceQuery, setSourceQuery] = useState("");
   const [dialogs, setDialogs] = useState([]);
   const [loadingDialogs, setLoadingDialogs] = useState(false);
   const [dialogsError, setDialogsError] = useState("");
+  const [resolvingSource, setResolvingSource] = useState(false);
+  const [sourceError, setSourceError] = useState("");
   const [showAdvanced, setShowAdvanced] = useState(
     Boolean(
       initial.excludeWords ||
@@ -551,7 +570,7 @@ function WatcherDialog({ initial, accounts, onClose, onSaved }) {
   }, [form.accountId]);
 
   const selectedTargets = useMemo(
-    () => new Set((form.sources || []).map((s) => s.target)),
+    () => new Set((form.sources || []).map((s) => (s.target || "").toLowerCase())),
     [form.sources],
   );
 
@@ -591,25 +610,39 @@ function WatcherDialog({ initial, accounts, onClose, onSaved }) {
   const filteredDialogs = useMemo(() => {
     const q = sourceQuery.trim().toLowerCase();
     if (!q) return dialogs;
-    return dialogs.filter(
-      (d) =>
-        (d.name || "").toLowerCase().includes(q) ||
-        (d.id || "").toLowerCase().includes(q) ||
-        (d.sub || "").toLowerCase().includes(q),
-    );
+    const normalized = normalizeSourceInput(sourceQuery).toLowerCase();
+    const qBare = bareChatId(q);
+    return dialogs.filter((d) => {
+      const name = (d.name || "").toLowerCase();
+      const id = (d.id || "").toLowerCase();
+      const sub = (d.sub || "").toLowerCase();
+      const chatId = String(d.chatId || "").toLowerCase();
+      const dBare = bareChatId(chatId);
+      return (
+        name.includes(q) ||
+        id.includes(q) ||
+        sub.includes(q) ||
+        (normalized && id.includes(normalized)) ||
+        (chatId && chatId.includes(q)) ||
+        (qBare.length >= 4 && dBare && dBare.includes(qBare))
+      );
+    });
   }, [dialogs, sourceQuery]);
 
   const trimmedQuery = sourceQuery.trim();
+  const normalizedQuery = normalizeSourceInput(trimmedQuery);
   const looksLikeAddress =
-    trimmedQuery.startsWith("@") || /^-?\d{5,}$/.test(trimmedQuery);
+    /^@[a-zA-Z0-9_]{4,32}$/.test(normalizedQuery) ||
+    /^-?\d{5,20}$/.test(normalizedQuery);
 
   function toggleSource(target, targetName = "", targetType = "channel") {
     const clean = target.trim();
     if (!clean) return;
-    if (selectedTargets.has(clean)) {
+    setSourceError("");
+    if (selectedTargets.has(clean.toLowerCase())) {
       set(
         "sources",
-        form.sources.filter((s) => s.target !== clean),
+        form.sources.filter((s) => s.target.toLowerCase() !== clean.toLowerCase()),
       );
       return;
     }
@@ -619,22 +652,69 @@ function WatcherDialog({ initial, accounts, onClose, onSaved }) {
     ]);
   }
 
-  function addManualSource() {
-    const clean = sourceQuery.trim();
-    if (!clean) return;
-    if (!selectedTargets.has(clean)) {
-      set("sources", [
-        ...form.sources,
-        { target: clean, targetName: clean, targetType: "channel" },
-      ]);
+  async function addManualSource() {
+    const candidate = normalizeSourceInput(sourceQuery);
+    if (!candidate) return;
+    setSourceError("");
+    if (!form.accountId) {
+      setSourceError("请先选择监听账号。");
+      return;
     }
-    setSourceQuery("");
+    const localMatch = dialogs.find((d) => {
+      const idLower = (d.id || "").toLowerCase();
+      const chatId = String(d.chatId || "");
+      return (
+        idLower === candidate.toLowerCase() ||
+        (chatId && (chatId === candidate || bareChatId(chatId) === bareChatId(candidate)))
+      );
+    });
+    if (localMatch) {
+      if (!selectedTargets.has(localMatch.id.toLowerCase())) {
+        set("sources", [
+          ...form.sources,
+          { target: localMatch.id, targetName: localMatch.name, targetType: localMatch.type },
+        ]);
+      }
+      setSourceQuery("");
+      return;
+    }
+    if (!/^@[a-zA-Z0-9_]{4,32}$/.test(candidate) && !/^-?\d{1,20}$/.test(candidate)) {
+      setSourceError("请输入有效的 @用户名、t.me/用户名 链接或数字会话 ID。");
+      return;
+    }
+    setResolvingSource(true);
+    try {
+      const info = await api("/targets/resolve", {
+        method: "POST",
+        body: {
+          accountId: form.accountId,
+          target: candidate,
+          allowReadonly: true,
+        },
+      });
+      const resolvedTarget = info.target || candidate;
+      if (!selectedTargets.has(resolvedTarget.toLowerCase())) {
+        set("sources", [
+          ...form.sources,
+          {
+            target: resolvedTarget,
+            targetName: info.targetName || resolvedTarget,
+            targetType: info.targetType || "channel",
+          },
+        ]);
+      }
+      setSourceQuery("");
+    } catch (e) {
+      setSourceError(e.message || "验证失败，无法找到该会话。");
+    } finally {
+      setResolvingSource(false);
+    }
   }
 
   function removeSource(target) {
     set(
       "sources",
-      form.sources.filter((s) => s.target !== target),
+      form.sources.filter((s) => s.target.toLowerCase() !== target.toLowerCase()),
     );
   }
 
@@ -719,7 +799,8 @@ function WatcherDialog({ initial, accounts, onClose, onSaved }) {
         <div className="field">
           <div className="between" style={{ marginBottom: 8 }}>
             <label htmlFor="w-source-input" style={{ marginBottom: 0 }}>
-              监听来源（已选 {form.sources.length} 个）
+              监听来源（已选 {form.sources.length} 个
+              {dialogs.length > 0 ? ` · 已加载 ${dialogs.length} 个会话` : ""}）
             </label>
             <button
               type="button"
@@ -737,13 +818,18 @@ function WatcherDialog({ initial, accounts, onClose, onSaved }) {
             <div className="source-tags-box" aria-label="已选监听来源">
               {form.sources.length === 0 ? (
                 <span className="source-tags-empty">
-                  还没有选择会话，请在下方列表点击勾选，或直接输入 @用户名 / ID 添加
+                  还没有选择会话，请在下方列表点击勾选，或输入 @用户名 / t.me 链接 / 数字 ID 验证添加
                 </span>
               ) : (
                 form.sources.map((s) => (
                   <span key={s.target} className="source-tag">
-                    <span className="source-tag-name" title={s.target}>
+                    <span className="source-tag-name" title={`${s.targetName || s.target} (${s.target})`}>
                       {s.targetName || s.target}
+                      {s.targetName && s.targetName !== s.target ? (
+                        <span style={{ opacity: 0.72, fontWeight: 400, marginLeft: 4 }}>
+                          {s.target}
+                        </span>
+                      ) : null}
                     </span>
                     <button
                       type="button"
@@ -762,12 +848,15 @@ function WatcherDialog({ initial, accounts, onClose, onSaved }) {
               <input
                 id="w-source-input"
                 value={sourceQuery}
-                onChange={(e) => setSourceQuery(e.target.value)}
-                placeholder="搜索下方会话，或输入 @用户名 / 会话 ID 后点添加"
+                onChange={(e) => {
+                  setSourceQuery(e.target.value);
+                  if (sourceError) setSourceError("");
+                }}
+                placeholder="按名称、@用户名或数字 ID 搜索，未找到可点右侧验证并添加"
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    if (looksLikeAddress) addManualSource();
+                    if (looksLikeAddress && !resolvingSource) addManualSource();
                   }
                 }}
               />
@@ -775,27 +864,29 @@ function WatcherDialog({ initial, accounts, onClose, onSaved }) {
                 <Button
                   type="button"
                   onClick={addManualSource}
-                  title="把输入框内容直接作为监听目标添加"
+                  disabled={resolvingSource}
+                  title="向 Telegram 验证该会话并添加为监听目标"
                 >
-                  手动添加
+                  {resolvingSource ? "验证中…" : "验证并添加"}
                 </Button>
               )}
             </div>
 
+            {sourceError && <Notice type="error">{sourceError}</Notice>}
             {dialogsError && <Notice type="error">{dialogsError}</Notice>}
 
-            <div className="source-list" role="listbox" aria-label="最近会话列表">
+            <div className="source-list" role="listbox" aria-label="会话列表">
               {loadingDialogs ? (
-                <div className="source-list-empty">正在读取最近会话…</div>
+                <div className="source-list-empty">正在读取全部会话…</div>
               ) : filteredDialogs.length === 0 ? (
                 <div className="source-list-empty">
                   {trimmedQuery
-                    ? `没有找到包含“${trimmedQuery}”的最近会话，可直接点右侧“手动添加”`
-                    : "暂无最近会话，可直接输入 @用户名 或数字会话 ID 手动添加"}
+                    ? `会话列表中没有匹配“${trimmedQuery}”的项目，可直接点右侧“验证并添加”向 Telegram 实时查询`
+                    : "暂无会话，可直接输入 @用户名、t.me 链接或数字会话 ID 验证添加"}
                 </div>
               ) : (
                 filteredDialogs.slice(0, 50).map((d) => {
-                  const selected = selectedTargets.has(d.id);
+                  const selected = selectedTargets.has((d.id || "").toLowerCase());
                   return (
                     <button
                       key={d.id}
@@ -813,6 +904,7 @@ function WatcherDialog({ initial, accounts, onClose, onSaved }) {
                           <span className="source-row-name">{d.name}</span>
                           <span className="source-row-sub">
                             {dialogTypeLabel(d.type)} · {d.id}
+                            {d.chatId && d.chatId !== d.id ? ` · ${d.chatId}` : ""}
                           </span>
                         </span>
                       </span>
