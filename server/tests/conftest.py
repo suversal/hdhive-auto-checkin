@@ -74,6 +74,8 @@ class FakeClient:
             return await self.get_me()
         if target == "@test_user":
             return types.User(id=998, first_name="测试用户", username="test_user", bot=False)
+        if target == "@readonly_channel":
+            return SimpleNamespace(id=10012345, title="只读频道", username="readonly_channel", broadcast=True, creator=False, admin_rights=None, left=False)
         if isinstance(target, int) and target < 0:
             return SimpleNamespace(id=abs(target), title="测试群组", broadcast=False, left=False)
         return types.User(id=999, first_name="测试机器人", username="testbot", bot=True)

@@ -1603,7 +1603,7 @@ function RunDetail({ run: initialRun, store, onClose, onTask }) {
         </div>
         <div>
           <dt>触发方式</dt>
-          <dd>{run.source === "scheduled" ? "定时执行" : "手动执行"}</dd>
+          <dd>{run.source === "scheduled" ? "定时执行" : run.source === "webhook" ? "外部触发" : "手动执行"}</dd>
         </div>
         {run.scheduledAt && (
           <div>

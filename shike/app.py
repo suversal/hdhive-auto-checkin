@@ -24,13 +24,16 @@ from .config import Config
 from .database import Database, iso, new_id
 from .errors import AppError
 from .models import (
-    AccountNameInput, ApiCredentials, LoginCode, LoginInput, Model, PasswordChange, PasswordInput,
-    PhoneLogin, QRStart, SessionImport, SettingsInput, TaskInput,
+    AccountNameInput, ApiCredentials, InboundHookInput, InboundHookTrigger, InboundHookUpdate,
+    LoginCode, LoginInput, Model, PasswordChange, PasswordInput, PhoneLogin, QRStart,
+    SessionImport, SettingsInput, TaskInput, WatcherInput, WebhookInput, WebhookUpdate,
 )
+from .notifications import dispatch_webhooks, mask_url
 from .runner import Runner
 from .scheduling import next_time, preview
 from .security import BodyLimitMiddleware, InstanceLock, Vault, check_password, digest, password_hash
 from .telegram import TelegramService, telegram_error
+from .watcher import WatcherManager
 
 
 COOKIE = "shike_session"
@@ -49,6 +52,7 @@ class BulkInput(Model):
 class ResolveInput(Model):
     accountId: str = Field(min_length=1, max_length=100)
     target: str = Field(min_length=1, max_length=100)
+    allowReadonly: bool = False
 
 
 class NotificationToken(Model):
@@ -73,12 +77,16 @@ def create_app(config: Config | None = None, *, client_factory=None) -> FastAPI:
             for key in ("telegram_credentials", "notification_token"):
                 if encrypted := db.get(key):
                     vault.decrypt(encrypted)
+            for channel in db.webhooks(private=True):
+                vault.decrypt(channel["secretCipher"])
             telegram = TelegramService(db, vault, client_factory)
             runner = Runner(db, telegram)
+            watcher = WatcherManager(db, telegram, runner)
             app.state.db, app.state.vault = db, vault
-            app.state.telegram, app.state.runner = telegram, runner
+            app.state.telegram, app.state.runner, app.state.watcher = telegram, runner, watcher
             runner.recover()
             loop = asyncio.create_task(runner.loop(config.scheduler_interval)) if config.scheduler_enabled else None
+            watcher_loop = asyncio.create_task(watcher.loop(15.0)) if config.scheduler_enabled else None
             if config.open_browser:
                 async def open_local_browser():
                     import webbrowser
@@ -89,9 +97,11 @@ def create_app(config: Config | None = None, *, client_factory=None) -> FastAPI:
             try:
                 yield
             finally:
-                if loop:
-                    loop.cancel()
-                    await asyncio.gather(loop, return_exceptions=True)
+                for bg in (loop, watcher_loop):
+                    if bg:
+                        bg.cancel()
+                        await asyncio.gather(bg, return_exceptions=True)
+                await watcher.stop()
                 await runner.stop()
                 await telegram.close()
         finally:
@@ -107,12 +117,14 @@ def create_app(config: Config | None = None, *, client_factory=None) -> FastAPI:
             if not length.isdigit() or int(length) > 1024 * 1024:
                 return JSONResponse({"code": "BODY_TOO_LARGE", "message": "请求内容过大。"}, status_code=413)
             if request.method not in ("GET", "HEAD", "OPTIONS"):
-                origin = request.headers.get("origin")
-                expected = config.public_url or str(request.base_url).rstrip("/")
-                if origin and origin != expected:
-                    return JSONResponse({"code": "ORIGIN_INVALID", "message": "请求来源不匹配，请从面板原地址操作。"}, status_code=403)
-                if request.headers.get("sec-fetch-site") == "cross-site":
-                    return JSONResponse({"code": "ORIGIN_INVALID", "message": "不允许跨站提交。"}, status_code=403)
+                is_public_hook = request.url.path.startswith("/api/hooks/") and request.url.path.endswith("/trigger")
+                if not is_public_hook:
+                    origin = request.headers.get("origin")
+                    expected = config.public_url or str(request.base_url).rstrip("/")
+                    if origin and origin != expected:
+                        return JSONResponse({"code": "ORIGIN_INVALID", "message": "请求来源不匹配，请从面板原地址操作。"}, status_code=403)
+                    if request.headers.get("sec-fetch-site") == "cross-site":
+                        return JSONResponse({"code": "ORIGIN_INVALID", "message": "不允许跨站提交。"}, status_code=403)
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
@@ -248,7 +260,14 @@ def create_app(config: Config | None = None, *, client_factory=None) -> FastAPI:
                     }
             counts = {r[0]: r[1] for r in connection.execute("SELECT status,COUNT(*) FROM runs WHERE created>=? GROUP BY status", (midnight,))}
         summary = {"todayExecuted": sum(n for status,n in counts.items() if status not in ("queued","running","skipped")), "attention": sum(counts.get(status,0) for status in ("error","failed","timeout","limited","interrupted"))}
-        return {"settings": settings, "tasks": tasks, "accounts": db().accounts(), "runs": runs, "serverTime": iso(), "version": __version__, "summary": summary, "adapter": "telegram" if client_factory is None else "test"}
+        return {
+            "settings": settings, "tasks": tasks, "accounts": db().accounts(), "runs": runs,
+            "webhooks": db().webhooks(), "hooks": db().hooks(),
+            "watchers": db().watchers(), "watchHits": db().watch_hits(100, 0),
+            "watcherStatus": app.state.watcher.status(),
+            "serverTime": iso(), "version": __version__, "summary": summary,
+            "adapter": "telegram" if client_factory is None else "test",
+        }
 
     @app.get("/api/settings")
     async def get_settings(current=Depends(auth)):
@@ -264,6 +283,8 @@ def create_app(config: Config | None = None, *, client_factory=None) -> FastAPI:
             for account in db().accounts():
                 await app.state.telegram.close_account(account["id"])
         db().set("settings", body.model_dump())
+        if proxy_changed:
+            await app.state.watcher.sync()
         return public_settings()
 
     @app.put("/api/settings/telegram")
@@ -347,6 +368,7 @@ def create_app(config: Config | None = None, *, client_factory=None) -> FastAPI:
         db().account(account_id)
         db().remove_account(account_id)
         await app.state.telegram.close_account(account_id)
+        await app.state.watcher.sync()
         return {"ok": True}
 
     @app.get("/api/accounts/{account_id}/dialogs")
@@ -360,7 +382,7 @@ def create_app(config: Config | None = None, *, client_factory=None) -> FastAPI:
             target = TaskInput.target_value(body.target)
         except ValueError:
             raise AppError("TARGET_INVALID", "目标应为 @用户名、数字会话 ID 或 me。") from None
-        return await app.state.telegram.resolve(body.accountId, target)
+        return await app.state.telegram.resolve(body.accountId, target, allow_readonly=body.allowReadonly)
 
     async def prepare_task(body: TaskInput):
         task = body.model_dump()
@@ -476,6 +498,200 @@ def create_app(config: Config | None = None, *, client_factory=None) -> FastAPI:
                 now = time.time()
                 connection.execute("INSERT INTO tasks VALUES (?,?,?,?,1,NULL,NULL,?,?)", (new_id("task"), available or None, json.dumps(item, ensure_ascii=False), 0, now, now))
         return {"imported": len(prepared), "enabled": False}
+
+    # --- Outbound Notification Channels (Webhooks) ---
+
+    @app.get("/api/webhooks")
+    async def list_webhooks(current=Depends(auth)):
+        return db().webhooks()
+
+    @app.post("/api/webhooks", status_code=201)
+    async def create_webhook(body: WebhookInput, current=Depends(auth)):
+        secret_payload = json.dumps({"url": body.url, "secret": body.secret}, ensure_ascii=False)
+        return db().save_webhook(
+            name=body.name,
+            kind=body.kind,
+            enabled=body.enabled,
+            config={"events": body.events, "group": body.group, "tags": body.tags},
+            secret_cipher=app.state.vault.encrypt(secret_payload),
+            url_preview=mask_url(body.url),
+            has_secret=bool(body.secret),
+        )
+
+    @app.put("/api/webhooks/{channel_id}")
+    async def update_webhook(channel_id: str, body: WebhookUpdate, current=Depends(auth)):
+        existing = db().webhook(channel_id, private=True)
+        old_secrets = json.loads(app.state.vault.decrypt(existing["secretCipher"]))
+        new_url = body.url or old_secrets["url"]
+        new_secret = old_secrets.get("secret", "") if body.secret is None else body.secret
+        secret_payload = json.dumps({"url": new_url, "secret": new_secret}, ensure_ascii=False)
+        return db().save_webhook(
+            name=body.name,
+            kind=body.kind,
+            enabled=body.enabled,
+            config={"events": body.events, "group": body.group, "tags": body.tags},
+            secret_cipher=app.state.vault.encrypt(secret_payload),
+            url_preview=mask_url(new_url),
+            has_secret=bool(new_secret),
+            channel_id=channel_id,
+        )
+
+    @app.delete("/api/webhooks/{channel_id}")
+    async def delete_webhook(channel_id: str, current=Depends(auth)):
+        db().remove_webhook(channel_id)
+        return {"ok": True}
+
+    @app.post("/api/webhooks/{channel_id}/test")
+    async def test_webhook(channel_id: str, current=Depends(auth)):
+        await dispatch_webhooks(
+            db(), app.state.vault,
+            title="拾刻测试通知",
+            text="你的外部通知通道已经连通。",
+            event="run",
+            data={"test": True},
+            channel_id=channel_id,
+        )
+        return {"sent": True}
+
+    # --- Inbound Webhook Triggers ---
+
+    @app.get("/api/hooks")
+    async def list_hooks(current=Depends(auth)):
+        return db().hooks()
+
+    @app.post("/api/hooks", status_code=201)
+    async def create_hook(body: InboundHookInput, current=Depends(auth)):
+        raw_token = "shk_" + secrets.token_urlsafe(32)
+        hook = db().create_hook(
+            body.taskId, body.name, digest(raw_token), raw_token[:12],
+            allow_override=body.allowOverride, enabled=body.enabled,
+        )
+        return {**hook, "token": raw_token}
+
+    @app.patch("/api/hooks/{hook_id}")
+    async def update_hook(hook_id: str, body: InboundHookUpdate, current=Depends(auth)):
+        return db().update_hook(hook_id, name=body.name, allow_override=body.allowOverride, enabled=body.enabled)
+
+    @app.post("/api/hooks/{hook_id}/rotate")
+    async def rotate_hook(hook_id: str, current=Depends(auth)):
+        raw_token = "shk_" + secrets.token_urlsafe(32)
+        hook = db().update_hook(hook_id, token_hash=digest(raw_token), token_prefix=raw_token[:12])
+        return {**hook, "token": raw_token}
+
+    @app.delete("/api/hooks/{hook_id}")
+    async def delete_hook(hook_id: str, current=Depends(auth)):
+        db().remove_hook(hook_id)
+        return {"ok": True}
+
+    @app.post("/api/hooks/{hook_id}/trigger", status_code=202)
+    async def trigger_hook(
+        hook_id: str,
+        request: Request,
+        authorization: str | None = Header(default=None),
+        x_shike_hook_token: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ):
+        limit(request, "hook:" + hook_id, limit=30, window=60)
+        token = ""
+        if authorization and authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+        elif x_shike_hook_token:
+            token = x_shike_hook_token.strip()
+        if not token or len(token) > 256:
+            raise AppError("HOOK_UNAUTHORIZED", "缺少有效的触发器令牌。", 401)
+        hook = db().hook(hook_id, private=True)
+        if not hmac.compare_digest(digest(token), hook["tokenHash"]):
+            raise AppError("HOOK_UNAUTHORIZED", "触发器令牌不正确。", 401)
+        if not hook["enabled"]:
+            raise AppError("HOOK_DISABLED", "该外部触发器已停用。", 403)
+        raw_body = await request.body()
+        payload = InboundHookTrigger()
+        if raw_body.strip():
+            try:
+                payload = InboundHookTrigger.model_validate_json(raw_body)
+            except ValidationError:
+                raise AppError("VALIDATION_ERROR", "触发请求 JSON 参数格式不正确。", 422) from None
+        key = idempotency_key or payload.idempotencyKey
+        if key and len(key) > 128:
+            raise AppError("IDEMPOTENCY_INVALID", "执行请求标识过长。")
+        overrides = None
+        if hook["allowOverride"] and (payload.text or payload.vars):
+            overrides = {}
+            if payload.text:
+                overrides["text"] = payload.text
+            if payload.vars:
+                overrides["vars"] = payload.vars
+        run = app.state.runner.enqueue(hook["taskId"], key, source="webhook", overrides=overrides)
+        db().record_hook_trigger(hook_id)
+        return run
+
+    # --- Passive Telegram Watchers ---
+
+    async def prepare_watcher(body: WatcherInput):
+        watcher = body.model_dump()
+        if watcher["enabled"]:
+            if not watcher["accountId"]:
+                raise AppError("ACCOUNT_REQUIRED", "请先选择监听账号。")
+            account = db().account(watcher["accountId"])
+            if account["status"] == "invalid":
+                raise AppError("SESSION_INVALID", "请先重新登录这个监听账号。", 409)
+            resolved_sources = []
+            seen_targets = set()
+            for src in watcher["sources"]:
+                if src["target"] in seen_targets:
+                    continue
+                seen_targets.add(src["target"])
+                info = await app.state.telegram.resolve(watcher["accountId"], src["target"], allow_readonly=True)
+                resolved_sources.append(info)
+            watcher["sources"] = resolved_sources
+            if watcher["forwardTo"]:
+                fwd = await app.state.telegram.resolve(watcher["accountId"], watcher["forwardTo"], allow_readonly=False)
+                watcher["forwardTo"] = fwd["target"]
+                watcher["forwardToName"] = fwd["targetName"]
+        elif watcher["accountId"]:
+            db().account(watcher["accountId"])
+        return watcher
+
+    @app.get("/api/watchers")
+    async def list_watchers(current=Depends(auth)):
+        return {"items": db().watchers(), "status": app.state.watcher.status()}
+
+    @app.post("/api/watchers", status_code=201)
+    async def create_watcher(body: WatcherInput, current=Depends(auth)):
+        watcher = await prepare_watcher(body)
+        saved = db().save_watcher(watcher)
+        await app.state.watcher.sync()
+        return saved
+
+    @app.put("/api/watchers/{watcher_id}")
+    async def update_watcher(watcher_id: str, body: WatcherInput, current=Depends(auth)):
+        db().watcher(watcher_id)
+        watcher = await prepare_watcher(body)
+        saved = db().save_watcher(watcher, watcher_id)
+        await app.state.watcher.sync()
+        return saved
+
+    @app.patch("/api/watchers/{watcher_id}/enabled")
+    async def toggle_watcher(watcher_id: str, body: EnabledInput, current=Depends(auth)):
+        existing = db().watcher(watcher_id)
+        base = {k: v for k, v in existing.items() if k in WatcherInput.model_fields}
+        base["enabled"] = body.enabled
+        watcher = await prepare_watcher(WatcherInput.model_validate(base))
+        saved = db().save_watcher(watcher, watcher_id)
+        await app.state.watcher.sync()
+        return saved
+
+    @app.delete("/api/watchers/{watcher_id}")
+    async def delete_watcher(watcher_id: str, current=Depends(auth)):
+        db().remove_watcher(watcher_id)
+        await app.state.watcher.sync()
+        return {"ok": True}
+
+    @app.get("/api/watchers/hits")
+    async def list_watch_hits(limit: int = 100, offset: int = 0, watcherId: str | None = None, current=Depends(auth)):
+        if not 1 <= limit <= 500 or offset < 0:
+            raise AppError("PAGINATION_INVALID", "记录分页范围无效。")
+        return {"items": db().watch_hits(limit, offset, watcherId), "offset": offset, "limit": limit}
 
     if config.web_dir.exists():
         app.mount("/assets", StaticFiles(directory=config.web_dir), name="assets")

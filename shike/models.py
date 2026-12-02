@@ -109,7 +109,7 @@ class SettingsInput(Model):
     notification: Literal["failure", "summary", "all", "none"] = "failure"
     summaryTime: str = "21:00"
     retention: Literal["7", "30", "90"] = "30"
-    notifyTarget: Literal["me", "bot"] = "me"
+    notifyTarget: Literal["me", "bot", "webhook"] = "me"
     notifyChat: str = Field(default="", max_length=100)
 
     @model_validator(mode="after")
@@ -177,3 +177,175 @@ class SessionImport(Model):
 class PasswordChange(Model):
     current: str = Field(min_length=1, max_length=1024)
     password: str = Field(min_length=10, max_length=1024)
+
+
+class WebhookInput(Model):
+    name: str = Field(min_length=1, max_length=60)
+    kind: Literal["webhook", "bark", "feishu", "dingtalk", "wecom", "ntfy"] = "webhook"
+    url: str = Field(min_length=8, max_length=2000)
+    secret: str = Field(default="", max_length=500)
+    enabled: bool = True
+    events: list[Literal["run", "summary", "watcher"]] = Field(default_factory=lambda: ["run", "summary", "watcher"], min_length=1, max_length=5)
+    group: str = Field(default="", max_length=60)
+    tags: str = Field(default="", max_length=120)
+
+    @field_validator("name")
+    @classmethod
+    def nonblank_name(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("请填写通道名称")
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def valid_url(cls, value):
+        from .notifications import validate_webhook_url
+        return validate_webhook_url(value)
+
+    @field_validator("events")
+    @classmethod
+    def unique_events(cls, value):
+        return list(dict.fromkeys(value))
+
+
+class WebhookUpdate(Model):
+    name: str = Field(min_length=1, max_length=60)
+    kind: Literal["webhook", "bark", "feishu", "dingtalk", "wecom", "ntfy"] = "webhook"
+    url: str = Field(default="", max_length=2000)
+    secret: str | None = Field(default=None, max_length=500)
+    enabled: bool = True
+    events: list[Literal["run", "summary", "watcher"]] = Field(default_factory=lambda: ["run", "summary", "watcher"], min_length=1, max_length=5)
+    group: str = Field(default="", max_length=60)
+    tags: str = Field(default="", max_length=120)
+
+    @field_validator("name")
+    @classmethod
+    def nonblank_name(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("请填写通道名称")
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def valid_optional_url(cls, value):
+        value = value.strip()
+        if not value:
+            return ""
+        from .notifications import validate_webhook_url
+        return validate_webhook_url(value)
+
+    @field_validator("events")
+    @classmethod
+    def unique_events(cls, value):
+        return list(dict.fromkeys(value))
+
+
+class InboundHookInput(Model):
+    taskId: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=60)
+    allowOverride: bool = True
+    enabled: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def nonblank_name(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("请填写触发器名称")
+        return value
+
+
+class InboundHookUpdate(Model):
+    name: str | None = Field(default=None, min_length=1, max_length=60)
+    allowOverride: bool | None = None
+    enabled: bool | None = None
+
+    @field_validator("name")
+    @classmethod
+    def nonblank_name(cls, value):
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            raise ValueError("请填写触发器名称")
+        return value
+
+
+class InboundHookTrigger(Model):
+    text: str | None = Field(default=None, max_length=4096)
+    vars: dict[str, str] = Field(default_factory=dict, max_length=20)
+    idempotencyKey: str | None = Field(default=None, max_length=128)
+
+    @field_validator("vars")
+    @classmethod
+    def valid_vars(cls, value):
+        cleaned = {}
+        for k, v in value.items():
+            if not re.fullmatch(r"[a-zA-Z0-9_]{1,32}", k):
+                raise ValueError("变量名仅支持字母、数字和下划线（1-32 位）")
+            if len(str(v)) > 1000:
+                raise ValueError("单个变量值不能超过 1000 个字符")
+            cleaned[k] = str(v)
+        return cleaned
+
+
+class WatcherSource(Model):
+    target: str = Field(min_length=1, max_length=100)
+    targetName: str = Field(default="", max_length=200)
+    targetType: Literal["bot", "user", "group", "channel", "self"] = "channel"
+
+    @field_validator("target")
+    @classmethod
+    def target_value(cls, value):
+        return TaskInput.target_value(value)
+
+
+class WatcherInput(Model):
+    name: str = Field(min_length=1, max_length=60)
+    accountId: str = Field(default="", max_length=100)
+    sources: list[WatcherSource] = Field(min_length=1, max_length=20)
+    keywords: str = Field(default="", max_length=1000)
+    matchMode: Literal["any", "all", "regex"] = "any"
+    excludeWords: str = Field(default="", max_length=1000)
+    senderFilter: str = Field(default="", max_length=500)
+    onlyMedia: bool = False
+    cooldownSeconds: int = Field(default=0, ge=0, le=86400)
+    notify: bool = True
+    forwardTo: str = Field(default="", max_length=100)
+    forwardToName: str = Field(default="", max_length=200)
+    enabled: bool = True
+    revision: int | None = None
+
+    @field_validator("name")
+    @classmethod
+    def nonblank_name(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("请填写监听规则名称")
+        return value
+
+    @field_validator("forwardTo")
+    @classmethod
+    def valid_forward(cls, value):
+        value = value.strip()
+        if not value:
+            return ""
+        return TaskInput.target_value(value)
+
+    @model_validator(mode="after")
+    def validate_watcher(self):
+        if self.matchMode == "regex":
+            pattern = self.keywords.strip()
+            if not pattern:
+                raise ValueError("正则模式需要填写匹配表达式")
+            if len(pattern) > 300:
+                raise ValueError("正则表达式长度不能超过 300 个字符")
+            try:
+                re.compile(pattern)
+            except re.error:
+                raise ValueError("正则表达式语法无效") from None
+        if not self.notify and not self.forwardTo:
+            raise ValueError("请至少开启“推送通知”或设置“转发目标”")
+        return self

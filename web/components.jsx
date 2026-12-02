@@ -204,6 +204,8 @@ function Nav({ route, store, close }) {
   const items = [
     ["overview", "grid", "概览"],
     ["tasks", "list", "我的任务", store.tasks.length],
+    ["watchers", "radar", "消息监听", (store.watchers || []).length],
+    ["integrations", "webhook", "外部联动", (store.webhooks || []).length + (store.hooks || []).length],
     ["accounts", "users", "账号", store.accounts.length],
     ["runs", "history", "执行记录"],
     ["templates", "layers", "任务模板"],

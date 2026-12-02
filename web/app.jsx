@@ -17,6 +17,8 @@ function App() {
   const names = {
     overview: "概览",
     tasks: "我的任务",
+    watchers: "消息监听",
+    integrations: "外部联动",
     accounts: "Telegram 账号",
     runs: "执行记录",
     templates: "任务模板",
@@ -484,6 +486,17 @@ function App() {
     changePassword: () => setModal({ type: "password" }),
     openRun: (record) => setModal({ type: "record", run: record }),
     onOpen: (record) => setModal({ type: "record", run: record }),
+    refresh,
+    notify,
+    confirm: (cfg) =>
+      setModal({
+        type: "confirm",
+        ...cfg,
+        action: async () => {
+          await cfg.action();
+          setModal(null);
+        },
+      }),
   };
   let page;
   if (auth === null) {
@@ -537,6 +550,10 @@ function App() {
         <Overview store={store} actions={actions} />
       ) : route === "tasks" ? (
         <TasksPage store={store} actions={actions} />
+      ) : route === "watchers" ? (
+        <WatchersPage store={store} actions={actions} />
+      ) : route === "integrations" ? (
+        <IntegrationsPage store={store} actions={actions} />
       ) : route === "accounts" ? (
         <AccountsPage store={store} actions={actions} />
       ) : route === "runs" ? (

@@ -1,9 +1,23 @@
 function Overview({ store, actions }) {
   const { tasks, accounts, runs } = store,
+    watchers = store.watchers || [],
+    watchHits = store.watchHits || [],
+    watcherStatus = store.watcherStatus || {},
+    webhooks = store.webhooks || [],
+    hooks = store.hooks || [],
     enabled = tasks.filter((t) => t.enabled),
+    enabledWatchers = watchers.filter((w) => w.enabled),
+    enabledWebhooks = webhooks.filter((c) => c.enabled),
+    failedWebhooks = enabledWebhooks.filter((c) => c.lastStatus === "failed"),
+    enabledHooks = hooks.filter((h) => h.enabled),
     today = runs.filter(
       (r) =>
         dateKey(r.at, store.settings.timezone) ===
+        dateKey(Date.now(), store.settings.timezone),
+    ),
+    todayHits = watchHits.filter(
+      (h) =>
+        dateKey(h.at, store.settings.timezone) ===
         dateKey(Date.now(), store.settings.timezone),
     ),
     attention = today.filter((r) =>
@@ -17,7 +31,7 @@ function Overview({ store, actions }) {
     .flatMap((t) => getNextRuns(t, 1).map((d) => ({ t, d })))
     .sort((a, b) => a.d - b.d)
     .slice(0, 3);
-  if (!tasks.length)
+  if (!tasks.length && !watchers.length && !webhooks.length && !hooks.length)
     return (
       <section data-screen-label="概览 · 空白状态">
         <PageHeader
@@ -189,34 +203,55 @@ function Overview({ store, actions }) {
               </Notice>
             </div>
           )}
-          <div className="panel">
-            <div className="panel-head">
-              <div className="row">
-                <h2>正在安排的任务</h2>
-                <span className="tag">{enabled.length} 个已开启</span>
+          {failedWebhooks.length > 0 && (
+            <div className="mb-24">
+              <Notice type="error">
+                <div className="between wrap">
+                  <span>
+                    有 {failedWebhooks.length} 个外部通知通道最近发送失败（
+                    {failedWebhooks.map((c) => c.name).join("、")}），请检查地址或网络。
+                  </span>
+                  <button
+                    className="text-btn"
+                    onClick={() => actions.navigate("integrations")}
+                  >
+                    前往检查
+                    <Icon name="arrow" size={13} />
+                  </button>
+                </div>
+              </Notice>
+            </div>
+          )}
+          {tasks.length > 0 && (
+            <div className="panel">
+              <div className="panel-head">
+                <div className="row">
+                  <h2>正在安排的任务</h2>
+                  <span className="tag">{enabled.length} 个已开启</span>
+                </div>
+                <a className="text-btn" href="#tasks" style={{ fontSize: 11 }}>
+                  全部任务
+                  <Icon name="chevron" size={12} />
+                </a>
               </div>
-              <a className="text-btn" href="#tasks" style={{ fontSize: 11 }}>
-                全部任务
-                <Icon name="chevron" size={12} />
-              </a>
+              <TaskList
+                compact
+                tasks={tasks.slice(0, 4)}
+                accounts={accounts}
+                {...actions}
+              />
+              <div className="panel-footer">
+                <button
+                  className="text-btn"
+                  onClick={() => actions.create()}
+                  style={{ fontSize: 11 }}
+                >
+                  <Icon name="plus" size={14} />
+                  再安排一件小事
+                </button>
+              </div>
             </div>
-            <TaskList
-              compact
-              tasks={tasks.slice(0, 4)}
-              accounts={accounts}
-              {...actions}
-            />
-            <div className="panel-footer">
-              <button
-                className="text-btn"
-                onClick={() => actions.create()}
-                style={{ fontSize: 11 }}
-              >
-                <Icon name="plus" size={14} />
-                再安排一件小事
-              </button>
-            </div>
-          </div>
+          )}
           <div className="section-head">
             <h2>最近发生</h2>
             <a href="#runs" className="text-btn" style={{ fontSize: 11 }}>
@@ -225,38 +260,100 @@ function Overview({ store, actions }) {
             </a>
           </div>
           <div className="panel" style={{ padding: "8px 22px" }}>
-            {runs.slice(0, 3).map((r) => (
-              <div
-                className="activity-row"
-                key={r.id}
-                style={{ width: "100%", textAlign: "left" }}
-              >
+            {runs.length ? (
+              runs.slice(0, 3).map((r) => (
                 <div
-                  className={
-                    "iconbox " + (r.status === "timeout" ? "amber" : "")
-                  }
+                  className="activity-row"
+                  key={r.id}
+                  style={{ width: "100%", textAlign: "left" }}
                 >
-                  <Icon
-                    name={r.status === "timeout" ? "clock" : "check"}
-                    size={13}
-                  />
-                </div>
-                <div className="grow">
-                  <div className="row wrap">
-                    <button
-                      className="table-name"
-                      onClick={() => actions.openRun(r)}
-                    >
-                      {r.taskName}
-                    </button>
-                    <Badge status={r.status} />
+                  <div
+                    className={
+                      "iconbox " + (r.status === "timeout" ? "amber" : "")
+                    }
+                  >
+                    <Icon
+                      name={r.status === "timeout" ? "clock" : "check"}
+                      size={13}
+                    />
                   </div>
-                  <ReplyPreview run={r} />
+                  <div className="grow">
+                    <div className="row wrap">
+                      <button
+                        className="table-name"
+                        onClick={() => actions.openRun(r)}
+                      >
+                        {r.taskName}
+                      </button>
+                      <Badge status={r.status} />
+                    </div>
+                    <ReplyPreview run={r} />
+                  </div>
+                  <small>{formatAt(r.at, true).split(" ")[1]}</small>
                 </div>
-                <small>{formatAt(r.at, true).split(" ")[1]}</small>
+              ))
+            ) : (
+              <div className="mini-note" style={{ padding: "14px 0" }}>
+                还没有任务执行记录。
               </div>
-            ))}
+            )}
           </div>
+          {(watchers.length > 0 || watchHits.length > 0) && (
+            <>
+              <div className="section-head">
+                <h2>最近监听命中</h2>
+                <a href="#watchers" className="text-btn" style={{ fontSize: 11 }}>
+                  管理监听
+                  <Icon name="chevron" size={12} />
+                </a>
+              </div>
+              <div className="panel" style={{ padding: "8px 22px" }}>
+                {watchHits.length ? (
+                  watchHits.slice(0, 3).map((h) => (
+                    <div
+                      className="activity-row"
+                      key={h.id}
+                      style={{ width: "100%", textAlign: "left" }}
+                    >
+                      <div className="iconbox">
+                        <Icon name="radar" size={13} />
+                      </div>
+                      <div className="grow" style={{ minWidth: 0 }}>
+                        <div className="row wrap" style={{ gap: 6 }}>
+                          <button
+                            className="table-name"
+                            onClick={() => actions.navigate("watchers")}
+                          >
+                            {h.watcherName}
+                          </button>
+                          <span className="status blue">{h.matchedRule}</span>
+                          <span className="mini-note">
+                            {h.sourceName} · {h.sender}
+                          </span>
+                        </div>
+                        <div
+                          className="mini-note"
+                          style={{
+                            marginTop: 4,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {h.text}
+                        </div>
+                      </div>
+                      <small>{formatAt(h.at, true).split(" ")[1]}</small>
+                    </div>
+                  ))
+                ) : (
+                  <div className="mini-note" style={{ padding: "14px 0" }}>
+                    已开启 {enabledWatchers.length} 条监听规则，有新消息命中时会实时显示在这里。
+                  </div>
+                )}
+              </div>
+            </>
+          )}
         </div>
         <aside className="dashboard-aside">
           <div className="stack">
@@ -295,6 +392,88 @@ function Overview({ store, actions }) {
               </div>
               <div className="panel-footer mini-note">
                 时间以 {store.settings.timezone} 显示
+              </div>
+            </div>
+            <div className="panel">
+              <div className="panel-head">
+                <h2>监听与联动</h2>
+                <a
+                  href="#integrations"
+                  className="text-btn"
+                  style={{ fontSize: 11 }}
+                >
+                  配置
+                  <Icon name="chevron" size={12} />
+                </a>
+              </div>
+              <div className="connection-list">
+                <button
+                  type="button"
+                  className="connection-row overview-ext-row"
+                  onClick={() => actions.navigate("watchers")}
+                >
+                  <span className="iconbox">
+                    <Icon name="radar" size={15} />
+                  </span>
+                  <div className="grow">
+                    <p>消息监听</p>
+                    <small>
+                      {enabledWatchers.length > 0
+                        ? `${enabledWatchers.length} 条监听中 · 今日命中 ${todayHits.length} 次`
+                        : watchers.length > 0
+                          ? `共 ${watchers.length} 条规则（均已暂停）`
+                          : "点击创建第一条监听规则"}
+                    </small>
+                  </div>
+                  <Icon name="chevron" size={14} style={{ color: "var(--muted)" }} />
+                </button>
+                <button
+                  type="button"
+                  className="connection-row overview-ext-row"
+                  onClick={() => actions.navigate("integrations")}
+                >
+                  <span className="iconbox">
+                    <Icon name="bell" size={15} />
+                  </span>
+                  <div className="grow">
+                    <p>通知推送通道</p>
+                    <small>
+                      {failedWebhooks.length > 0
+                        ? `${failedWebhooks.length} 个通道最近发送失败`
+                        : enabledWebhooks.length > 0
+                          ? `已启用 ${enabledWebhooks.length} 个（Bark / 飞书等）`
+                          : "未配置外部推送通道"}
+                    </small>
+                  </div>
+                  <Icon
+                    name={failedWebhooks.length > 0 ? "alert" : "chevron"}
+                    size={14}
+                    style={{
+                      color:
+                        failedWebhooks.length > 0
+                          ? "var(--danger)"
+                          : "var(--muted)",
+                    }}
+                  />
+                </button>
+                <button
+                  type="button"
+                  className="connection-row overview-ext-row"
+                  onClick={() => actions.navigate("integrations")}
+                >
+                  <span className="iconbox">
+                    <Icon name="webhook" size={15} />
+                  </span>
+                  <div className="grow">
+                    <p>外部触发器</p>
+                    <small>
+                      {enabledHooks.length > 0
+                        ? `${enabledHooks.length} 个已启用 · 累计触发 ${hooks.reduce((s, h) => s + (h.triggerCount || 0), 0)} 次`
+                        : "未配置外部 HTTP 触发器"}
+                    </small>
+                  </div>
+                  <Icon name="chevron" size={14} style={{ color: "var(--muted)" }} />
+                </button>
               </div>
             </div>
             <div className="panel">
@@ -1275,8 +1454,16 @@ function SettingsPage({ store, actions }) {
                 >
                   <option value="me">执行账号的收藏夹（推荐）</option>
                   <option value="bot">通过独立通知机器人</option>
+                  <option value="webhook">仅通过外部通知推送（Bark / 飞书 / Webhook 等）</option>
                 </SelectControl>
               </Field>
+              <p className="mini-note mb-24">
+                当前已在{" "}
+                <a href="#integrations" className="text-btn small">
+                  外部联动
+                </a>{" "}
+                启用 {(store.webhooks || []).filter((c) => c.enabled).length} 个通知通道（支持 Bark、飞书、钉钉、企业微信、ntfy、Webhook），对应事件会自动同步推送。
+              </p>
               {form.notifyTarget === "bot" && (
                 <>
                   <Field
@@ -1442,7 +1629,7 @@ function HelpPage({ actions }) {
           ],
           [
             "执行账号和目标会话有什么区别？",
-            "执行账号是用谁的身份发送消息，目标会话是消息发给谁。例如：用“我的主账号”，向“HDHive 机器人”发送“赌狗签到”。",
+            "执行账号是用谁的身份发送消息，目标会话是消息发给谁。例如：用“我的主账号”，向“每日签到机器人”发送“签到”。",
           ],
           [
             "为什么收到回复，不一定显示成功？",
@@ -1459,6 +1646,14 @@ function HelpPage({ actions }) {
           [
             "怎么把一个任务给朋友使用？",
             "导出该任务的模板即可。模板不会包含 Telegram 登录会话和通知 Token，朋友导入后选择自己的账号，再确认目标与时间。",
+          ],
+          [
+            "消息监听支持没有发言权限的只读频道吗？",
+            "支持。消息监听只读取新消息，不要求管理员或发言权限；你可以同时勾选多个频道、群组或私聊，命中关键词后即时推通知或自动转发到收藏夹。",
+          ],
+          [
+            "Bark 推送只需要填 URL 吗？通知内容怎么生成？",
+            "是的，只需要填写 https://api.day.app/你的设备Key（即使误粘贴了末尾的 /title/body 拾刻也会自动清理）。任务执行结果、每日摘要和消息监听命中的标题与正文都会由拾刻自动动态生成并推送。",
           ],
         ].map(([q, a]) => (
           <details className="faq" key={q}>

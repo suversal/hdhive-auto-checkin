@@ -86,6 +86,7 @@ class TelegramService:
         self.pending: dict[str, PendingLogin] = {}
         self.login_locks: dict[str, asyncio.Lock] = {}
         self.completed: dict[str, tuple[str, dict, float]] = {}
+        self.pinned_accounts: set[str] = set()
 
     def _real_client(self, session, api_id, api_hash, proxy):
         return TelegramClient(
@@ -274,7 +275,7 @@ class TelegramService:
             if account["blockedUntilEpoch"] > time.time():
                 raise AppError("TELEGRAM_FLOOD_WAIT", "Telegram 要求等待，请在限流结束后执行。", 429, retryAfter=int(account["blockedUntilEpoch"] - time.time()) + 1)
             client = self.clients.get(account_id)
-            if client is not None and time.monotonic() - self.last_used.get(account_id, 0) > 45:
+            if client is not None and account_id not in self.pinned_accounts and time.monotonic() - self.last_used.get(account_id, 0) > 45:
                 # Reconnect before any side effect after an idle interval. Some
                 # proxies silently drop sockets while is_connected stays true.
                 self.clients.pop(account_id, None)
@@ -315,7 +316,7 @@ class TelegramService:
         return self.db.account(account_id)
 
     @staticmethod
-    def entity_info(entity, target):
+    def entity_info(entity, target, *, allow_readonly=False):
         is_user = isinstance(entity, types.User)
         kind = "self" if target == "me" else "bot" if getattr(entity, "bot", False) else "user" if is_user else "channel" if getattr(entity, "broadcast", False) else "group"
         name = getattr(entity, "title", None) or " ".join(filter(None, [getattr(entity, "first_name", ""), getattr(entity, "last_name", "")])) or str(target)
@@ -323,11 +324,11 @@ class TelegramService:
             name = "发给自己（Telegram 收藏夹）"
         if getattr(entity, "left", False) or getattr(entity, "kicked", False):
             raise AppError("TARGET_NO_ACCESS", "当前账号已离开或无法访问这个会话。")
-        if kind == "channel" and not (getattr(entity, "creator", False) or getattr(getattr(entity, "admin_rights", None), "post_messages", False)):
+        if not allow_readonly and kind == "channel" and not (getattr(entity, "creator", False) or getattr(getattr(entity, "admin_rights", None), "post_messages", False)):
             raise AppError("TARGET_READ_ONLY", "当前账号没有在这个频道发布消息的权限。")
         return {"target": str(target), "targetName": name, "targetType": kind}
 
-    async def resolve(self, account_id, target):
+    async def resolve(self, account_id, target, *, allow_readonly=False):
         async with self.account_client(account_id) as client:
             try:
                 entity = await asyncio.wait_for(client.get_entity(int(target) if target.lstrip("-").isdigit() else target), 20)
@@ -339,7 +340,21 @@ class TelegramService:
                     entity = await asyncio.wait_for(client.get_entity(int(target) if target.lstrip("-").isdigit() else target), 20)
                 except ValueError:
                     raise AppError("TARGET_NOT_FOUND", "无法找到这个会话。请先在 Telegram 打开它，或从最近会话选择。") from None
-            return self.entity_info(entity, target)
+            return self.entity_info(entity, target, allow_readonly=allow_readonly)
+
+    async def forward_or_send(self, account_id, target, text, *, from_peer=None, message_id=None):
+        async with self.account_client(account_id) as client:
+            dest = "me" if target == "me" else await asyncio.wait_for(
+                client.get_entity(int(target) if target.lstrip("-").isdigit() else target), 20
+            )
+            if from_peer is not None and message_id is not None and hasattr(client, "forward_messages"):
+                try:
+                    await asyncio.wait_for(client.forward_messages(dest, message_id, from_peer), 30)
+                    return "forwarded"
+                except Exception:
+                    pass
+            await asyncio.wait_for(client.send_message(dest, text[:4000], parse_mode=None, link_preview=False), 30)
+            return "copied"
 
     async def dialogs(self, account_id, search=""):
         async with self.account_client(account_id) as client:
@@ -389,7 +404,7 @@ class TelegramService:
                     self.db.log(run_id, {"send": "准备发送消息", "wait": f"等待目标回复（最多 {step.get('seconds', 60)} 秒）", "click": "查找当前回复中的按钮", "delay": "间隔等待"}[step["type"]], step=index + 1, state="running")
                     if step["type"] == "send":
                         cursor = seq
-                        rendered = render_message(step["text"], task, execution_time)
+                        rendered = render_message(step["text"], task, execution_time, task.get("runtimeVars"))
                         if len(rendered) > 4096:
                             raise AppError("MESSAGE_TOO_LONG", "替换日期变量后消息超过 4096 个字符，请缩短内容。")
                         sent_texts.append(rendered)

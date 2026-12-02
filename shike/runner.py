@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from .database import Database, iso, new_id
 from .errors import AppError
+from .notifications import dispatch_webhooks
 from .scheduling import next_time
 from .telegram import TelegramService, telegram_error
 
@@ -55,12 +56,12 @@ class Runner:
         self.jobs[run_id] = job
         job.add_done_callback(lambda completed: self.jobs.pop(run_id, None))
 
-    def enqueue(self, task_id, key=None):
+    def enqueue(self, task_id, key=None, *, source="manual", overrides=None):
         task = self.db.task(task_id)
         account = self.db.account(task["accountId"], private=True)
         if account["blockedUntilEpoch"] > self.clock():
             raise AppError("TELEGRAM_FLOOD_WAIT", "账号仍处于 Telegram 限流等待中，请稍后执行。", 429, retryAfter=int(account["blockedUntilEpoch"] - self.clock()) + 1)
-        run, created = self.db.claim_run(task_id, "manual", key)
+        run, created = self.db.claim_run(task_id, source, key, overrides=overrides)
         if created:
             self.launch(run)
         return run
@@ -174,9 +175,21 @@ class Runner:
             job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
 
-    async def send_notification(self, text, account_id=None):
+    async def send_notification(self, text, account_id=None, *, title="拾刻通知", event="run", data=None, http_client=None):
         settings = self.db.get("settings")
-        if settings["notifyTarget"] == "bot":
+        target = settings["notifyTarget"]
+        if target == "webhook":
+            sent, failed = await dispatch_webhooks(
+                self.db, self.telegram.vault,
+                title=title, text=text, event=event, data=data, http_client=http_client,
+            )
+            if sent == 0 and failed == 0:
+                raise AppError("NOTIFICATION_NOT_CONFIGURED", "请先添加并启用至少一个外部通知通道。", 409)
+            if sent == 0 and failed > 0:
+                raise AppError("NOTIFICATION_FAILED", "外部通知通道发送失败，请检查通道地址与网络。", 502)
+            return
+
+        if target == "bot":
             import httpx
             import logging
             logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -188,14 +201,20 @@ class Runner:
                 response = await client.post("https://api.telegram.org/bot" + token + "/sendMessage", json={"chat_id": settings["notifyChat"], "text": text[:4000]})
                 if response.status_code != 200 or not response.json().get("ok"):
                     raise AppError("NOTIFICATION_FAILED", "通知未送达，请检查机器人 Token、会话 ID 和接收权限。", 502)
-            return
-        if account_id is None:
-            accounts = [a for a in self.db.accounts() if a["status"] == "connected"]
-            if not accounts:
-                raise AppError("NOTIFICATION_NO_ACCOUNT", "没有可用于发送通知的账号。", 409)
-            account_id = accounts[0]["id"]
-        async with self.telegram.account_client(account_id) as client:
-            await asyncio.wait_for(client.send_message("me", text[:4000], parse_mode=None, link_preview=False), 30)
+        else:
+            if account_id is None:
+                accounts = [a for a in self.db.accounts() if a["status"] == "connected"]
+                if not accounts:
+                    raise AppError("NOTIFICATION_NO_ACCOUNT", "没有可用于发送通知的账号。", 409)
+                account_id = accounts[0]["id"]
+            async with self.telegram.account_client(account_id) as client:
+                await asyncio.wait_for(client.send_message("me", text[:4000], parse_mode=None, link_preview=False), 30)
+
+        # Fan out to any enabled external webhook channels subscribed to this event.
+        await dispatch_webhooks(
+            self.db, self.telegram.vault,
+            title=title, text=text, event=event, data=data, http_client=http_client,
+        )
 
     async def notify_run(self, task, run_id):
         run = self.db.run(run_id)
@@ -204,7 +223,13 @@ class Runner:
             return
         detail = run.get("reply") or run.get("error") or ("消息已发送，本任务无需等待回复。" if run["status"] == "sent" else "没有文本回复")
         text = f"拾刻 · {task['name']}\n执行结果：{RESULT_LABELS.get(run['status'], run['status'])}\n目标：{task['target']}\n\n" + detail
-        await self.send_notification(text, task["accountId"])
+        await self.send_notification(
+            text,
+            task["accountId"],
+            title=f"拾刻 · {task['name']}",
+            event="run",
+            data={"runId": run_id, "taskId": task.get("id", ""), "taskName": task["name"], "status": run["status"], "target": task["target"]},
+        )
         self.db.update_run(run_id, notificationStatus="sent")
 
     async def maybe_summary(self):
@@ -230,7 +255,12 @@ class Runner:
         attention = sum(counts.get(status, 0) for status in FINAL_ERRORS)
         text = f"拾刻 · 每日摘要 {today}\n共 {total} 条记录，{attention} 次需要留意。\n" + "\n".join(r["taskName"] + "：" + RESULT_LABELS.get(r["status"], r["status"]) for r in runs)
         try:
-            await self.send_notification(text)
+            await self.send_notification(
+                text,
+                title=f"拾刻 · 每日摘要 {today}",
+                event="summary",
+                data={"date": today, "total": total, "attention": attention},
+            )
             self.db.set("last_summary_status", "sent")
         except Exception:
             self.db.set("last_summary_status", "failed")

@@ -47,12 +47,15 @@ def validate_snapshot(folder: Path):
         with closing(sqlite3.connect((folder / "shike.db").as_uri() + "?mode=ro", uri=True)) as db:
             if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise ValueError("备份数据库完整性检查失败。")
-            if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+            if db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2):
                 raise ValueError("备份的数据格式与此版本不兼容，请使用对应版本镜像。")
             for value, in db.execute("SELECT value FROM meta WHERE key IN ('telegram_credentials','notification_token')"):
                 fernet.decrypt(json.loads(value).encode())
             for value, in db.execute("SELECT session_cipher FROM accounts"):
                 fernet.decrypt(value.encode())
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='webhooks'").fetchone():
+                for value, in db.execute("SELECT secret_cipher FROM webhooks"):
+                    fernet.decrypt(value.encode())
     except (InvalidToken, sqlite3.Error, TypeError, KeyError) as exc:
         raise ValueError("备份数据库或加密密钥不匹配，未修改原数据。") from exc
 
@@ -136,6 +139,10 @@ def restore(data_dir: Path, archive_path: str, replace: bool = False):
                     config = json.loads(row["config"])
                     config["enabled"] = False
                     connection.execute("UPDATE tasks SET config=?,enabled=0,next_at=NULL,due_at=NULL,revision=revision+1 WHERE id=?", (json.dumps(config, ensure_ascii=False), row["id"]))
+                for row in connection.execute("SELECT id,config FROM watchers").fetchall():
+                    config = json.loads(row["config"])
+                    config["enabled"] = False
+                    connection.execute("UPDATE watchers SET config=?,enabled=0,revision=revision+1 WHERE id=?", (json.dumps(config, ensure_ascii=False), row["id"]))
                 for row in connection.execute("SELECT id,result FROM runs WHERE status IN ('queued','running')").fetchall():
                     result = json.loads(row["result"])
                     result.update(errorCode="BACKUP_RESTORED", error="从备份恢复的未完成执行已中断，不自动重发。", duration="恢复时中断")

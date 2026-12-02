@@ -561,6 +561,8 @@ function CommandPalette({ store, actions, onClose }) {
             {[
               ["overview", "概览", "grid"],
               ["tasks", "我的任务", "list"],
+              ["watchers", "消息监听", "radar"],
+              ["integrations", "外部联动", "webhook"],
               ["accounts", "Telegram 账号", "user"],
               ["runs", "执行记录", "history"],
               ["templates", "任务模板", "layers"],
@@ -576,6 +578,24 @@ function CommandPalette({ store, actions, onClose }) {
               </Command.Item>
             ))}
           </Command.Group>
+          {(store.watchers || []).length > 0 && (
+            <Command.Group heading="消息监听">
+              {store.watchers.map((w) => (
+                <Command.Item
+                  key={w.id}
+                  value={w.name + " " + (w.keywords || "")}
+                  onSelect={() => go("watchers")}
+                >
+                  <Icon name="radar" size={17} />
+                  <span className="grow">
+                    <strong>{w.name}</strong>
+                    <small>{w.keywords || "匹配全部消息"}</small>
+                  </span>
+                  <Badge status={w.enabled ? "enabled" : "paused"} />
+                </Command.Item>
+              ))}
+            </Command.Group>
+          )}
           <Command.Group heading="我的任务">
             {store.tasks.map((t) => (
               <Command.Item

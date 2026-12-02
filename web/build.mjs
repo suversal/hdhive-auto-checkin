@@ -17,6 +17,7 @@ const files = [
   "controls.jsx",
   "views.jsx",
   "flows.jsx",
+  "extensions.jsx",
   "app.jsx",
 ];
 const source = files
